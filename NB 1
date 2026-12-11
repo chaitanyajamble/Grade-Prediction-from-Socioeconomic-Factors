@@ -1,0 +1,211 @@
+
+ 
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+ 
+from sklearn.model_selection import train_test_split, GridSearchCV, StratifiedKFold
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler, OneHotEncoder, OrdinalEncoder
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LinearRegression, LogisticRegression
+from sklearn.ensemble import RandomForestRegressor, RandomForestClassifier, GradientBoostingRegressor
+from sklearn.metrics import (
+    mean_absolute_error, mean_squared_error, r2_score,
+    accuracy_score, f1_score, classification_report, confusion_matrix,
+    roc_auc_score, precision_recall_curve
+)
+ 
+RANDOM_STATE = 42
+DATA_PATH = "/-----/input/datasets/chaitanyajamble/grade-prediction-based-on-socioeconomic-factors/student_grade_ses_dataset.csv"   # update path as needed
+TASK = "regression"   # one of: "regression", "multiclass", "binary_imbalanced"
+ 
+# ---------------------------------------------------------------------------
+# 1. LOAD
+# ---------------------------------------------------------------------------
+df = pd.read_csv(DATA_PATH)
+print(f"Loaded: {df.shape[0]} rows x {df.shape[1]} columns")
+ 
+# ---------------------------------------------------------------------------
+# 2. CLEAN
+# ---------------------------------------------------------------------------
+# 2a. Drop exact duplicate rows (keep first) -- present by design for data-cleaning practice
+before = len(df)
+df = df.drop_duplicates(subset=[c for c in df.columns if c != "student_id"])
+print(f"Dropped {before - len(df)} duplicate rows")
+ 
+# 2b. Basic sanity filters / clipping of impossible values
+df["attendance_rate_pct"] = df["attendance_rate_pct"].clip(0, 100)
+df["final_grade_pct"] = df["final_grade_pct"].clip(0, 100)
+ 
+# 2c. Parse dates -> engineered features
+df["survey_date"] = pd.to_datetime(df["survey_date"])
+df["survey_month"] = df["survey_date"].dt.month
+ 
+# ---------------------------------------------------------------------------
+# 3. FEATURE ENGINEERING
+# ---------------------------------------------------------------------------
+edu_order = ["No Formal Education", "Primary", "Secondary", "Higher Secondary",
+             "Bachelor's Degree", "Master's Degree", "Doctorate"]
+edu_map = {e: i for i, e in enumerate(edu_order)}
+ 
+df["father_education_score"] = df["father_education_level"].map(edu_map)
+df["mother_education_score"] = df["mother_education_level"].map(edu_map)
+df["parent_education_avg"] = df[["father_education_score", "mother_education_score"]].mean(axis=1)
+ 
+df["income_per_capita"] = df["annual_family_income_inr"] / df["family_size"].replace(0, np.nan)
+df["has_both_internet_and_computer"] = (
+    (df["has_internet_access"] == 1) & (df["has_computer_or_laptop"] == 1)
+).astype(int)
+ 
+
+DROP_ALWAYS = ["student_id", "survey_date"]
+ 
+TARGETS = {
+    "regression": "final_grade_pct",
+    "multiclass": "grade_class",
+    "binary_imbalanced": "at_risk_flag",
+}
+LEAKY_FOR_TARGET = {
+    "regression": ["grade_class", "at_risk_flag"],
+    "multiclass": ["final_grade_pct", "at_risk_flag"],
+    "binary_imbalanced": ["final_grade_pct", "grade_class"],
+}
+ 
+target_col = TARGETS[TASK]
+drop_cols = DROP_ALWAYS + LEAKY_FOR_TARGET[TASK]
+y = df[target_col]
+X = df.drop(columns=[target_col] + drop_cols)
+ 
+numeric_features = X.select_dtypes(include=[np.number]).columns.tolist()
+categorical_features = X.select_dtypes(include=["object"]).columns.tolist()
+print(f"Numeric features ({len(numeric_features)}): {numeric_features}")
+print(f"Categorical features ({len(categorical_features)}): {categorical_features}")
+ 
+# ---------------------------------------------------------------------------
+# 4. TRAIN / TEST SPLIT
+# ---------------------------------------------------------------------------
+stratify = y if TASK in ("multiclass", "binary_imbalanced") else None
+X_train, X_test, y_train, y_test = train_test_split(
+    X, y, test_size=0.2, random_state=RANDOM_STATE, stratify=stratify
+)
+ 
+# ---------------------------------------------------------------------------
+# 5. PREPROCESSING PIPELINE
+# ---------------------------------------------------------------------------
+numeric_transformer = Pipeline(steps=[
+    ("imputer", SimpleImputer(strategy="median")),
+    ("scaler", StandardScaler()),
+])
+categorical_transformer = Pipeline(steps=[
+    ("imputer", SimpleImputer(strategy="most_frequent")),
+    ("onehot", OneHotEncoder(handle_unknown="ignore")),
+])
+preprocessor = ColumnTransformer(transformers=[
+    ("num", numeric_transformer, numeric_features),
+    ("cat", categorical_transformer, categorical_features),
+])
+ 
+# ---------------------------------------------------------------------------
+# 6. MODEL + PIPELINE 
+# ---------------------------------------------------------------------------
+if TASK == "regression":
+    model = GradientBoostingRegressor(random_state=RANDOM_STATE)
+    param_grid = {
+        "model__n_estimators": [200, 400],
+        "model__max_depth": [2, 3, 4],
+        "model__learning_rate": [0.05, 0.1],
+    }
+    pipe = Pipeline(steps=[("preprocess", preprocessor), ("model", model)])
+    search = GridSearchCV(pipe, param_grid, cv=5, scoring="r2", n_jobs=-1)
+    search.fit(X_train, y_train)
+    best = search.best_estimator_
+    print("Best params:", search.best_params_)
+ 
+    preds = best.predict(X_test)
+    print(f"MAE : {mean_absolute_error(y_test, preds):.2f}")
+    print(f"RMSE: {mean_squared_error(y_test, preds) ** 0.5:.2f}")
+    print(f"R2  : {r2_score(y_test, preds):.3f}")
+ 
+    # baseline comparison
+    baseline = LinearRegression()
+    base_pipe = Pipeline(steps=[("preprocess", preprocessor), ("model", baseline)])
+    base_pipe.fit(X_train, y_train)
+    base_preds = base_pipe.predict(X_test)
+    print(f"[Baseline LinearRegression] R2: {r2_score(y_test, base_preds):.3f}")
+ 
+elif TASK == "multiclass":
+    model = RandomForestClassifier(
+        n_estimators=400, class_weight="balanced", random_state=RANDOM_STATE
+    )
+    pipe = Pipeline(steps=[("preprocess", preprocessor), ("model", model)])
+    cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=RANDOM_STATE)
+    param_grid = {"model__max_depth": [None, 8, 14], "model__min_samples_leaf": [1, 3, 5]}
+    search = GridSearchCV(pipe, param_grid, cv=cv, scoring="f1_macro", n_jobs=-1)
+    search.fit(X_train, y_train)
+    best = search.best_estimator_
+    print("Best params:", search.best_params_)
+ 
+    preds = best.predict(X_test)
+    print(f"Accuracy   : {accuracy_score(y_test, preds):.3f}")
+    print(f"Macro-F1   : {f1_score(y_test, preds, average='macro'):.3f}")
+    print(classification_report(y_test, preds))
+    print("Confusion matrix:\n", confusion_matrix(y_test, preds, labels=sorted(y.unique())))
+ 
+elif TASK == "binary_imbalanced":
+    model = RandomForestClassifier(
+        n_estimators=400, class_weight="balanced_subsample", random_state=RANDOM_STATE
+    )
+    pipe = Pipeline(steps=[("preprocess", preprocessor), ("model", model)])
+    pipe.fit(X_train, y_train)
+ 
+    proba = pipe.predict_proba(X_test)[:, 1]
+    preds = (proba >= 0.5).astype(int)
+    print(f"ROC-AUC   : {roc_auc_score(y_test, proba):.3f}")
+    print(f"F1 (risk) : {f1_score(y_test, preds):.3f}")
+    print(classification_report(y_test, preds))
+ 
+    precision, recall, thresholds = precision_recall_curve(y_test, proba)
+    best_f1_idx = np.argmax(2 * precision * recall / (precision + recall + 1e-9))
+    print(f"Best-F1 threshold ~= {thresholds[max(best_f1_idx-1,0)]:.2f}")
+ 
+# ---------------------------------------------------------------------------
+# 7. FEATURE IMPORTANCE (tree-based models only)
+# ---------------------------------------------------------------------------
+try:
+    fitted_model = best.named_steps["model"] if "best" in dir() else pipe.named_steps["model"]
+    ohe = fitted_model if False else None
+    feature_names = (
+        numeric_features
+        + list(
+            (best if "best" in dir() else pipe)
+            .named_steps["preprocess"]
+            .named_transformers_["cat"]
+            .named_steps["onehot"]
+            .get_feature_names_out(categorical_features)
+        )
+    )
+    importances = fitted_model.feature_importances_
+    imp_df = pd.DataFrame({"feature": feature_names, "importance": importances})
+    imp_df = imp_df.sort_values("importance", ascending=False).head(15)
+    print("\nTop 15 feature importances:")
+    print(imp_df.to_string(index=False))
+ 
+    plt.figure(figsize=(8, 6))
+    sns.barplot(data=imp_df, x="importance", y="feature", color="#4C72B0")
+    plt.title(f"Top feature importances ({TASK})")
+    plt.tight_layout()
+    plt.savefig("feature_importance.png", dpi=150)
+    print("Saved feature_importance.png")
+except Exception as e:
+    print("Feature importance skipped:", e)
+ 
+# ---------------------------------------------------------------------------
+# 8. SAVE  PIPELINE
+# ---------------------------------------------------------------------------
+import joblib
+final_estimator = best if "best" in dir() else pipe
+joblib.dump(final_estimator, f"model_{TASK}.joblib")
+print(f"Saved trained pipeline -> model_{TASK}.joblib")
