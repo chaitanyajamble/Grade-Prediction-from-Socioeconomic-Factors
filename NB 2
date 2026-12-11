@@ -1,0 +1,368 @@
+import glob, os, warnings
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+from scipy import stats
+from scipy.stats import norm
+from sklearn.model_selection import KFold, StratifiedKFold, cross_val_score, cross_val_predict
+from sklearn.linear_model import LinearRegression, LogisticRegression
+from sklearn.preprocessing import StandardScaler
+from sklearn.pipeline import make_pipeline
+from sklearn.metrics import roc_auc_score, average_precision_score
+from sklearn.calibration import calibration_curve
+import lightgbm as lgb
+
+warnings.filterwarnings("ignore")
+sns.set_theme(style="whitegrid", context="notebook")
+pd.set_option("display.width", 160, "display.max_columns", 40)
+RNG = np.random.default_rng(42)
+SEED = 42
+raw = pd.read_csv("/-----/input/datasets/chaitanyajamble/grade-prediction-based-on-socioeconomic-factors/student_grade_ses_dataset.csv")
+print(raw.shape)
+raw.head()
+print("Exact duplicate rows:", raw.duplicated().sum())
+print("Duplicate student_id :", raw.student_id.duplicated().sum())
+df = raw.drop_duplicates().reset_index(drop=True)
+print("After de-duplication:", df.shape, "| unique ids:", df.student_id.nunique())
+summary = pd.DataFrame({
+    "dtype": df.dtypes.astype(str),
+    "n_unique": df.nunique(),
+    "missing": df.isna().sum(),
+    "missing_%": (df.isna().mean() * 100).round(2),
+})
+summary
+miss = df.isna().mean().sort_values(ascending=False)
+miss = miss[miss > 0] * 100
+fig, ax = plt.subplots(figsize=(8, 3.5))
+miss.plot.barh(ax=ax, color="steelblue")
+ax.invert_yaxis(); ax.set_xlabel("% missing"); ax.set_title("Missing values by column")
+plt.tight_layout(); plt.show()
+rows = []
+for c in miss.index:
+    m = df[c].isna()
+    t, p = stats.ttest_ind(df.loc[m, "final_grade_pct"], df.loc[~m, "final_grade_pct"], equal_var=False)
+    rows.append({"column": c, "n_missing": m.sum(),
+                 "grade_if_missing": df.loc[m, "final_grade_pct"].mean(),
+                 "grade_if_present": df.loc[~m, "final_grade_pct"].mean(), "p_value": p})
+mcar = pd.DataFrame(rows).round(3)
+display(mcar)
+mi = df[miss.index].isna().astype(int).corr()
+print("Max |corr| between two missing indicators:", np.abs(mi.values[np.triu_indices_from(mi, 1)]).max().round(3))
+print(f"Bonferroni threshold for {len(mcar)} tests: {0.05/len(mcar):.4f}")
+df["age_minus_grade"] = df.age - df.grade_level
+df["n_adults"] = df.family_size - df.num_siblings - 1
+
+fig, axes = plt.subplots(1, 3, figsize=(16, 4))
+df.age_minus_grade.value_counts().sort_index().plot.bar(ax=axes[0], color="slateblue")
+axes[0].set_title("age − grade_level\n(exactly 3 values, uniform)"); axes[0].set_xlabel("")
+
+ct = pd.crosstab(df.single_parent_household, df.n_adults)
+sns.heatmap(ct, annot=True, fmt="d", cmap="Blues", cbar=False, ax=axes[1])
+axes[1].set_title("single_parent_household vs adults in household\n(inconsistent)")
+axes[1].set_xlabel("family_size − siblings − 1")
+
+order = ["Low", "Lower-Middle", "Middle", "Upper-Middle", "High"]
+sns.boxplot(data=df, x="family_income_bracket", y="annual_family_income_inr", order=order,
+            ax=axes[2], color="lightsteelblue", fliersize=1)
+axes[2].set_yscale("log"); axes[2].set_title("Income bracket vs income (INR, log)\n(brackets overlap heavily)")
+axes[2].set_xlabel(""); axes[2].tick_params(axis="x", rotation=20)
+plt.tight_layout(); plt.show()
+print("Survey dates:", df.survey_date.min(), "→", df.survey_date.max(),
+      "for academic years", sorted(df.academic_year.unique()))
+print("Weekday distribution of surveys:", pd.to_datetime(df.survey_date).dt.day_name().value_counts().to_dict())
+print("\nMean final grade by school type:")
+print(df.groupby("school_type").final_grade_pct.mean().round(2).to_dict())
+print("Private-school share by income bracket:")
+print(pd.crosstab(df.family_income_bracket, df.school_type, normalize="index")["Private-Unaided"].reindex(order).round(3).to_dict())
+print(df.groupby("grade_class").final_grade_pct.agg(["min", "max", "count"]).reindex(list("ABCDF")))
+print()
+print(pd.crosstab(df.at_risk_flag, df.grade_class))
+print(f"\nAt-risk prevalence: {df.at_risk_flag.mean():.3%}")
+edu_map = {"No Formal Education": 0, "Primary": 1, "Secondary": 2, "Higher Secondary": 3,
+           "Bachelor's Degree": 4, "Master's Degree": 5, "Doctorate": 6}
+inc_map = {k: i for i, k in enumerate(order)}
+df["father_edu"] = df.father_education_level.map(edu_map)
+df["mother_edu"] = df.mother_education_level.map(edu_map)
+df["income_bracket_ord"] = df.family_income_bracket.map(inc_map)
+df["log_income"] = np.log(df.annual_family_income_inr)
+df["grade_change"] = df.final_grade_pct - df.previous_year_grade_pct
+
+num_cols = ["previous_year_grade_pct", "log_income", "income_bracket_ord", "father_edu", "mother_edu",
+            "study_hours_per_week", "attendance_rate_pct", "has_internet_access", "has_computer_or_laptop",
+            "extra_tutoring", "parental_involvement_score", "distance_to_school_km", "num_siblings",
+            "family_size", "single_parent_household", "grade_level", "age", "age_minus_grade"]
+corr = df[num_cols + ["final_grade_pct"]].corr()["final_grade_pct"].drop("final_grade_pct").sort_values()
+fig, ax = plt.subplots(figsize=(8, 6))
+corr.plot.barh(ax=ax, color=np.where(corr > 0, "seagreen", "indianred"))
+ax.set_title("Pearson correlation with final_grade_pct"); ax.axvline(0, c="k", lw=.8)
+plt.tight_layout(); plt.show()
+CAT_COLS = ["gender", "school_type", "residence_type", "scholarship_status", "father_occupation",
+            "mother_occupation", "academic_year"]
+NUM_COLS = ["previous_year_grade_pct", "log_income", "income_bracket_ord", "father_edu", "mother_edu",
+            "study_hours_per_week", "attendance_rate_pct", "has_internet_access", "has_computer_or_laptop",
+            "extra_tutoring", "parental_involvement_score", "distance_to_school_km", "num_siblings",
+            "family_size", "single_parent_household", "grade_level", "age"]
+
+def build_X(d):
+    X = d[NUM_COLS].copy()
+    for c in NUM_COLS:
+        if X[c].isna().any():
+            X[c + "_missing"] = X[c].isna().astype(int)
+            X[c] = X[c].fillna(X[c].median())
+    cats = d[CAT_COLS].fillna("Missing")
+    X = pd.concat([X, pd.get_dummies(cats, drop_first=True, dtype=float)], axis=1)
+    return X.astype(float)
+
+X = build_X(df)
+y = df.final_grade_pct.values
+y_risk = df.at_risk_flag.values
+print(X.shape)
+kf = KFold(5, shuffle=True, random_state=SEED)
+lin = make_pipeline(StandardScaler(), LinearRegression())
+gbm = lgb.LGBMRegressor(n_estimators=600, learning_rate=0.03, num_leaves=15, min_child_samples=40,
+                        subsample=0.8, subsample_freq=1, colsample_bytree=0.8, random_state=SEED, verbose=-1)
+r2_lin = cross_val_score(lin, X, y, cv=kf, scoring="r2")
+r2_gbm = cross_val_score(gbm, X, y, cv=kf, scoring="r2")
+print(f"Linear regression  R² = {r2_lin.mean():.3f} ± {r2_lin.std():.3f}")
+print(f"LightGBM           R² = {r2_gbm.mean():.3f} ± {r2_gbm.std():.3f}")
+fig, axes = plt.subplots(1, 2, figsize=(15, 5))
+ok = df.previous_year_grade_pct.notna()
+axes[0].scatter(df.loc[ok & (df.at_risk_flag == 0), "previous_year_grade_pct"],
+                df.loc[ok & (df.at_risk_flag == 0), "final_grade_pct"], s=4, alpha=.25, c="grey", label="not at risk")
+axes[0].scatter(df.loc[ok & (df.at_risk_flag == 1), "previous_year_grade_pct"],
+                df.loc[ok & (df.at_risk_flag == 1), "final_grade_pct"], s=12, c="firebrick", label="at risk (F)")
+axes[0].axhline(40, ls="--", c="k", lw=.8); axes[0].plot([20, 100], [20, 100], c="k", lw=.5)
+axes[0].set_xlabel("previous_year_grade_pct"); axes[0].set_ylabel("final_grade_pct")
+axes[0].set_title("Most F students were ordinary the year before"); axes[0].legend()
+
+sns.histplot(df.grade_change.dropna(), bins=80, ax=axes[1], color="steelblue")
+axes[1].set_yscale("log"); axes[1].set_title("Year-on-year change (log count): a heavy left tail")
+axes[1].set_xlabel("final − previous grade")
+plt.tight_layout(); plt.show()
+
+F = df[df.at_risk_flag == 1]
+print(f"F students with previous grade ≥ 50: {(F.previous_year_grade_pct >= 50).mean():.0%}")
+print(f"F students with previous grade ≥ 60: {(F.previous_year_grade_pct >= 60).mean():.0%}")
+naive = df.dropna(subset=["previous_year_grade_pct"]).assign(shock_naive=lambda d: d.grade_change < -30)
+naive.groupby("shock_naive")[["previous_year_grade_pct", "log_income", "has_internet_access"]].mean().round(2)
+def fit_shock_mixture(X, y, n_iter=200, tol=1e-8, init=(0.02, 30.0, 10.0)):
+    # EM for: y ~ (1-pi) N(Xb, s^2) + pi N(mu_s, s_s^2)
+    A = np.column_stack([np.ones(len(X)), np.asarray(X, float)])
+    pi, mu_s, s_s = init
+    beta = np.linalg.lstsq(A, y, rcond=None)[0]
+    s = np.std(y - A @ beta)
+    ll_old = -np.inf
+    for _ in range(n_iter):
+        mu = A @ beta
+        l0 = (1 - pi) * norm.pdf(y, mu, s)
+        l1 = pi * norm.pdf(y, mu_s, s_s)
+        r = l1 / (l0 + l1)
+        ll = np.log(l0 + l1).sum()
+        w = 1 - r
+        sw = np.sqrt(w)
+        beta = np.linalg.lstsq(A * sw[:, None], y * sw, rcond=None)[0]
+        mu = A @ beta
+        s = np.sqrt((w * (y - mu) ** 2).sum() / w.sum())
+        pi = r.mean()
+        mu_s = (r * y).sum() / r.sum()
+        s_s = np.sqrt((r * (y - mu_s) ** 2).sum() / r.sum())
+        if abs(ll - ll_old) < tol: break
+        ll_old = ll
+    return dict(beta=beta, sigma=s, pi=pi, mu_s=mu_s, sigma_s=s_s, r=r, mu=A @ beta, loglik=ll)
+
+def predict_mu(params, X):
+    A = np.column_stack([np.ones(len(X)), np.asarray(X, float)])
+    return A @ params["beta"]
+
+mix = fit_shock_mixture(X.values, y)
+df["expected_grade"] = mix["mu"]
+df["p_shock"] = mix["r"]
+print(f"shock rate  π      = {mix['pi']:.3%}  (≈ {mix['pi']*len(df):.0f} students)")
+print(f"shock grade μs, σs = {mix['mu_s']:.1f}, {mix['sigma_s']:.1f}")
+print(f"normal noise σ     = {mix['sigma']:.2f}")
+print(f"students with posterior p_shock > 0.5: {(df.p_shock > .5).sum()}")
+A = np.column_stack([np.ones(len(X)), X.values])
+b_ols = np.linalg.lstsq(A, y, rcond=None)[0]
+s_ols = np.std(y - A @ b_ols)
+ll_single = norm.logpdf(y, A @ b_ols, s_ols).sum()
+k_single, k_mix = A.shape[1] + 1, A.shape[1] + 4
+bic = lambda ll, k: -2 * ll + k * np.log(len(y))
+print(f"BIC single Gaussian : {bic(ll_single, k_single):,.0f}")
+print(f"BIC shock mixture   : {bic(mix['loglik'], k_mix):,.0f}   (lower is better)")
+fig, axes = plt.subplots(1, 2, figsize=(15, 5))
+sc = axes[0].scatter(df.expected_grade, df.final_grade_pct, c=df.p_shock, cmap="coolwarm", s=5, vmin=0, vmax=1)
+axes[0].plot([40, 100], [40, 100], c="k", lw=.6); axes[0].axhline(40, ls="--", c="k", lw=.8)
+axes[0].set_xlabel("expected grade  xᵀβ  (normal process)"); axes[0].set_ylabel("observed final grade")
+axes[0].set_title("Shock cases fall off the line, at any expected level")
+plt.colorbar(sc, ax=axes[0], label="posterior P(shock)")
+
+resid = df.final_grade_pct - df.expected_grade
+grid = np.linspace(-80, 40, 400)
+sns.histplot(resid, bins=90, stat="density", ax=axes[1], color="lightgrey")
+axes[1].plot(grid, (1 - mix["pi"]) * norm.pdf(grid, 0, mix["sigma"]), c="steelblue", label="normal component")
+# shock component in residual space (approx.: shift by mean expected grade of shocked students)
+shift = (df.expected_grade * df.p_shock).sum() / df.p_shock.sum()
+axes[1].plot(grid, mix["pi"] * norm.pdf(grid, mix["mu_s"] - shift, np.sqrt(mix["sigma_s"]**2 + df.expected_grade.var())),
+             c="firebrick", label="shock component (approx.)")
+axes[1].set_yscale("log"); axes[1].set_ylim(1e-5, 0.1); axes[1].legend()
+axes[1].set_title("Residual density (log): two components"); axes[1].set_xlabel("observed − expected")
+plt.tight_layout(); plt.show()
+
+sh = df[df.p_shock > .5]
+# Do shocked grades depend on what the student was expected to score?
+# Look only at unambiguous shocks (more than 30 points below expectation) within quintiles of expected grade.
+clear = df[(df.expected_grade - df.final_grade_pct) > 30]
+q = pd.qcut(df.expected_grade, 5)
+display(clear.groupby(q.loc[clear.index]).final_grade_pct.agg(["count", "mean", "std"]).round(1)
+        .rename_axis("expected-grade quintile"))
+rows = []
+for c in ["school_type", "residence_type", "gender", "family_income_bracket", "scholarship_status",
+          "academic_year", "single_parent_household", "has_internet_access", "extra_tutoring"]:
+    g = df.groupby(c).p_shock.agg(["mean", "sum", "count"])
+    # chi-square on expected shock counts vs non-shock counts
+    obs = np.column_stack([g["sum"], g["count"] - g["sum"]])
+    p = stats.chi2_contingency(obs)[1]
+    rows.append({"variable": c, "min_rate": g["mean"].min(), "max_rate": g["mean"].max(), "chi2_p": p})
+grp = pd.DataFrame(rows)
+grp[["min_rate", "max_rate"]] = (grp[["min_rate", "max_rate"]] * 100).round(2)
+grp["chi2_p"] = grp.chi2_p.round(3)
+grp.rename(columns={"min_rate": "min shock rate %", "max_rate": "max shock rate %"})
+from sklearn.linear_model import LogisticRegression as _LR
+# Previous grade is excluded from the shock-rate model (it is already in the grade model).
+X_noprev = X.drop(columns=[c for c in X.columns if c.startswith("previous_year_grade_pct")])
+Xs = StandardScaler().fit_transform(X_noprev.values)
+
+def fit_shock_mixture_pix(X_grade, y, Xs, start, n_iter=60):
+    # EM where the shock probability depends on features via a logistic model
+    A = np.column_stack([np.ones(len(X_grade)), np.asarray(X_grade, float)])
+    beta, s, mu_s, s_s = start["beta"].copy(), start["sigma"], start["mu_s"], start["sigma_s"]
+    pi = np.full(len(y), start["pi"])
+    lr = _LR(C=1e4, max_iter=3000)
+    XX, yy = np.vstack([Xs, Xs]), np.r_[np.ones(len(y)), np.zeros(len(y))]
+    for _ in range(n_iter):
+        mu = A @ beta
+        l0, l1 = (1 - pi) * norm.pdf(y, mu, s), pi * norm.pdf(y, mu_s, s_s)
+        r = l1 / (l0 + l1); w = 1 - r; sw = np.sqrt(w)
+        beta = np.linalg.lstsq(A * sw[:, None], y * sw, rcond=None)[0]; mu = A @ beta
+        s = np.sqrt((w * (y - mu) ** 2).sum() / w.sum())
+        mu_s = (r * y).sum() / r.sum(); s_s = np.sqrt((r * (y - mu_s) ** 2).sum() / r.sum())
+        lr.fit(XX, yy, sample_weight=np.r_[r, 1 - r])     # weighted logistic M-step for pi(x)
+        pi = lr.predict_proba(Xs)[:, 1]
+    mu = A @ beta
+    ll = np.log((1 - pi) * norm.pdf(y, mu, s) + pi * norm.pdf(y, mu_s, s_s)).sum()
+    return ll, pd.Series(lr.coef_.ravel(), index=X_noprev.columns), pi
+
+ll_pix, gamma, pi_x = fit_shock_mixture_pix(X.values, y, Xs, mix)
+LR_stat = 2 * (ll_pix - mix["loglik"]); dof = Xs.shape[1]
+print(f"Likelihood-ratio statistic = {LR_stat:.1f} on {dof} df  →  p = {stats.chi2.sf(LR_stat, dof):.3f}")
+print(f"Range of fitted shock probabilities π(x): {pi_x.min():.3%} – {pi_x.max():.3%}  "
+      "(this spread is fitted noise: the test says it adds nothing)")
+print("\nLargest (standardised) coefficients — none is individually meaningful:")
+print(gamma.reindex(gamma.abs().sort_values(ascending=False).index).head(6).round(3))
+THR = 40
+p_struct = (1 - mix["pi"]) * norm.cdf((THR - df.expected_grade) / mix["sigma"])
+p_shockF = mix["pi"] * norm.cdf((THR - mix["mu_s"]) / mix["sigma_s"])
+df["p_risk_oracle"] = p_struct + p_shockF
+
+exp_struct, exp_shock = p_struct.sum(), p_shockF * len(df)
+print(f"Observed F students           : {df.at_risk_flag.sum()}")
+print(f"Expected structural F (model) : {exp_struct:.0f}  ({exp_struct/(exp_struct+exp_shock):.0%})")
+print(f"Expected shock F (model)      : {exp_shock:.0f}  ({exp_shock/(exp_struct+exp_shock):.0%})")
+print(f"Lowest expected grade in the whole data: {df.expected_grade.min():.1f}")
+print(f"Students whose expected grade is below 40: {(df.expected_grade < 40).sum()}")
+
+fig, ax = plt.subplots(figsize=(6, 3.5))
+ax.bar(["structural", "shock"], [exp_struct, exp_shock], color=["steelblue", "firebrick"])
+ax.set_ylabel("expected # of F students"); ax.set_title("Where do at-risk students come from?")
+plt.tight_layout(); plt.show()
+B = 300
+mu_hat, s_hat = df.expected_grade.values, mix["sigma"]
+oracle_auc, oracle_ap = [], []
+for b in range(B):
+    shock = RNG.random(len(df)) < mix["pi"]
+    ysim = np.where(shock, RNG.normal(mix["mu_s"], mix["sigma_s"], len(df)), RNG.normal(mu_hat, s_hat))
+    ysim = np.clip(ysim, 0, 100)
+    lab = (ysim < THR).astype(int)
+    oracle_auc.append(roc_auc_score(lab, df.p_risk_oracle))
+    oracle_ap.append(average_precision_score(lab, df.p_risk_oracle))
+oracle_auc, oracle_ap = np.array(oracle_auc), np.array(oracle_ap)
+print(f"Bayes-optimal ROC-AUC : {oracle_auc.mean():.3f}  (95% range {np.percentile(oracle_auc,2.5):.3f}–{np.percentile(oracle_auc,97.5):.3f})")
+print(f"Bayes-optimal PR-AUC  : {oracle_ap.mean():.3f}  (95% range {np.percentile(oracle_ap,2.5):.3f}–{np.percentile(oracle_ap,97.5):.3f})")
+print(f"Prevalence (PR-AUC of a random model): {y_risk.mean():.3f}")
+print(f"\nOracle probabilities scored on the REAL labels: ROC-AUC = {roc_auc_score(y_risk, df.p_risk_oracle):.3f}, "
+      f"PR-AUC = {average_precision_score(y_risk, df.p_risk_oracle):.3f}")
+clf_logit = make_pipeline(StandardScaler(), LogisticRegression(max_iter=3000, C=0.1, class_weight="balanced"))
+clf_gbm = lgb.LGBMClassifier(n_estimators=400, learning_rate=0.02, num_leaves=7, min_child_samples=40,
+                             scale_pos_weight=10, subsample=0.8, subsample_freq=1, colsample_bytree=0.8,
+                             random_state=SEED, verbose=-1)
+results = {}
+for name, m in [("Logistic regression", clf_logit), ("LightGBM", clf_gbm)]:
+    aucs, aps = [], []
+    for rep in range(5):
+        cv = StratifiedKFold(5, shuffle=True, random_state=SEED + rep)
+        p = cross_val_predict(m, X, y_risk, cv=cv, method="predict_proba")[:, 1]
+        aucs.append(roc_auc_score(y_risk, p)); aps.append(average_precision_score(y_risk, p))
+    results[name] = (np.mean(aucs), np.std(aucs), np.mean(aps), np.std(aps))
+    print(f"{name:20s} ROC-AUC = {np.mean(aucs):.3f} ± {np.std(aucs):.3f} | PR-AUC = {np.mean(aps):.3f} ± {np.std(aps):.3f}")
+pred_ols, pred_mix, fold_params = np.zeros(len(df)), np.zeros(len(df)), []
+for tr, te in kf.split(X):
+    A_tr = np.column_stack([np.ones(len(tr)), X.values[tr]])
+    b = np.linalg.lstsq(A_tr, y[tr], rcond=None)[0]
+    pred_ols[te] = np.column_stack([np.ones(len(te)), X.values[te]]) @ b
+    pm = fit_shock_mixture(X.values[tr], y[tr])
+    pred_mix[te] = predict_mu(pm, X.values[te])
+    fold_params.append((te, pm))
+
+clean = df.p_shock < .5
+for name, p in [("OLS", pred_ols), ("Mixture regression", pred_mix)]:
+    rmse = np.sqrt(np.mean((y[clean] - p[clean]) ** 2))
+    r2 = 1 - np.sum((y[clean] - p[clean]) ** 2) / np.sum((y[clean] - y[clean].mean()) ** 2)
+    print(f"{name:20s} on non-shock students: RMSE = {rmse:.2f}, R² = {r2:.3f}")
+p_two, floor_two = np.zeros(len(df)), np.zeros(len(df))
+for te, pm in fold_params:
+    mu_te = predict_mu(pm, X.values[te])
+    floor_two[te] = pm["pi"] * norm.cdf((THR - pm["mu_s"]) / pm["sigma_s"])   # shock part, same for everyone
+    p_two[te] = (1 - pm["pi"]) * norm.cdf((THR - mu_te) / pm["sigma"]) + floor_two[te]
+
+p_gbm = cross_val_predict(clf_gbm, X, y_risk, cv=StratifiedKFold(5, shuffle=True, random_state=SEED), method="predict_proba")[:, 1]
+p_log_unw = cross_val_predict(make_pipeline(StandardScaler(), LogisticRegression(max_iter=3000, C=0.1)),
+                              X, y_risk, cv=StratifiedKFold(5, shuffle=True, random_state=SEED), method="predict_proba")[:, 1]
+
+def brier(yb, p): return np.mean((yb - p) ** 2)
+tbl = pd.DataFrame({
+    "ROC-AUC": [roc_auc_score(y_risk, p) for p in (p_two, p_log_unw, p_gbm)],
+    "PR-AUC": [average_precision_score(y_risk, p) for p in (p_two, p_log_unw, p_gbm)],
+    "Brier": [brier(y_risk, p) for p in (p_two, p_log_unw, p_gbm)],
+    "mean predicted": [p.mean() for p in (p_two, p_log_unw, p_gbm)],
+}, index=["Two-part mixture model", "Logistic (unweighted)", "LightGBM (class-weighted)"]).round(4)
+tbl["observed rate"] = round(y_risk.mean(), 4)
+tbl
+fig, ax = plt.subplots(figsize=(6.5, 5))
+for p, name, c in [(p_two, "Two-part mixture", "seagreen"), (p_log_unw, "Logistic", "steelblue"), (p_gbm, "LightGBM (weighted)", "darkorange")]:
+    fr, mp = calibration_curve(y_risk, p, n_bins=8, strategy="quantile")
+    ax.plot(mp, fr, "o-", c=c, label=name)
+ax.plot([0, .15], [0, .15], "k--", lw=.8); ax.set_xlim(0, .15); ax.set_ylim(0, .15)
+ax.axhline(p_shockF, c="firebrick", ls=":", label=f"shock floor ≈ {p_shockF:.1%}")
+ax.set_xlabel("predicted P(at risk)"); ax.set_ylabel("observed rate"); ax.legend(fontsize=9)
+ax.set_title("Calibration (quantile bins)")
+plt.tight_layout(); plt.show()
+df["risk_two_part"] = p_two
+df["risk_structural_share"] = 1 - floor_two / p_two
+top = df.sort_values("risk_two_part", ascending=False).head(10)
+top[["student_id", "expected_grade", "risk_two_part", "risk_structural_share", "previous_year_grade_pct",
+     "family_income_bracket", "study_hours_per_week", "attendance_rate_pct", "final_grade_pct"]].round(3)
+shock_list = df[df.p_shock > .5].sort_values("p_shock", ascending=False)
+print(f"{len(shock_list)} students flagged as probable shocks; "
+      f"{(shock_list.at_risk_flag==1).mean():.0%} of them are F, the rest are unexpectedly low D grades.")
+shock_list[["student_id", "previous_year_grade_pct", "expected_grade", "final_grade_pct", "p_shock", "grade_class"]].head(10).round(2)
+# How many shock-F students would a "top-200 riskiest" list have caught?
+k = 200
+in_topk = df.risk_two_part.rank(ascending=False, method="first") <= k
+F_mask = df.at_risk_flag == 1
+shockF = F_mask & (df.p_shock > .5); structF = F_mask & (df.p_shock <= .5)
+print(f"Top-{k} at-risk list (two-part model) catches:")
+print(f"  structural F students: {in_topk[structF].mean():.0%}  ({in_topk[structF].sum()}/{structF.sum()})")
+print(f"  shock F students     : {in_topk[shockF].mean():.0%}  ({in_topk[shockF].sum()}/{shockF.sum()})")
+print(f"  expected by chance   : {k/len(df):.0%}")
+
